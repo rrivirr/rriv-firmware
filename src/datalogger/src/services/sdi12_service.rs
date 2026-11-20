@@ -5,7 +5,10 @@ use core::fmt::{self, Write};
 pub const MEASUREMENTS_IN_PAYLOAD: u8 = 4;
 
 pub enum Sdi12Command {
+    Acknowledge,
+    Identify,
     M,
+    MC,
     Mc(char),
     D(char),
     HA,
@@ -118,6 +121,7 @@ pub struct Sdi12RxProcessor {
     awake: bool,
     data: [f64; 36],
     total_measurements: usize,
+    crc_enabled: bool,
 }
 
 impl<'a> Sdi12RxProcessor {
@@ -127,6 +131,7 @@ impl<'a> Sdi12RxProcessor {
             awake: false,
             data: [-5.0; 36],
             total_measurements: 0,
+            crc_enabled: false,
         }
     }
 
@@ -141,11 +146,17 @@ impl<'a> Sdi12RxProcessor {
     }
 
     pub fn set_total_measurements(&mut self, n: usize) {
-        self.total_measurements = n;
+        self.total_measurements = n.min(self.data.len());
     }
 
     pub fn fill_data(&mut self, index: usize, value: f64) {
-        self.data[index] = value;
+        if index < self.data.len() {
+            self.data[index] = value;
+        }
+    }
+
+    pub fn set_crc_enabled(&mut self, enabled: bool) {
+        self.crc_enabled = enabled;
     }
 
     pub fn get_data(&mut self, index: usize) -> f64 {
@@ -193,13 +204,14 @@ impl<'a> Sdi12RxProcessor {
                 // timeout after 100 milliseconds
                 let my_board = Sdi12Board::new(self.gpio, board);
                 let mut sdi12 = SDI12::new(my_board);
+                sdi12.clear_buffer();
                 sdi12.sleep();
                 defmt::println!("SDI12: command reception timeout");
                 return Err("Command reception timeout");
             }
         }
 
-        if buffer[0] != address {
+        if buffer[0] != address && !(buffer[0] == '?' && buffer[1] == '!') {
             self.sleep(board);
             board.usb_serial_send(format_args!("SDI12: sleep\n"));
             defmt::println!("{} != {}", buffer[0], address);
@@ -209,15 +221,31 @@ impl<'a> Sdi12RxProcessor {
         // board.usb_serial_send(format_args!("SDI12: received {}{}{}\n", buffer[0], buffer[1], buffer[2]));
         defmt::println!("SDI12: received {}{}{}", buffer[0], buffer[1], buffer[2]);
 
-        let mode = match (buffer[1], buffer[2]) {
-            ('M', '!') => Sdi12Command::M,
-            ('M', d @ '0'..='9') => Sdi12Command::Mc(d),
-            ('D', d @ '0'..='9') => Sdi12Command::D(d),
-            ('H', 'A') => Sdi12Command::HA,
+        let mode = match (buffer[1], buffer[2], buffer[3]) {
+            ('!', '\0', _) => Sdi12Command::Acknowledge,
+            ('I', '!', _) => Sdi12Command::Identify,
+            ('M', '!', _) => Sdi12Command::M,
+            ('M', 'C', '!') => Sdi12Command::MC,
+            ('M', d @ '0'..='9', '!') => Sdi12Command::Mc(d),
+            ('D', d @ '0'..='9', '!') => Sdi12Command::D(d),
+            ('H', 'A', '!') => Sdi12Command::HA,
             _ => return Err("Invalid Command"),
         };
 
         Ok(mode)
+    }
+
+    pub fn send_basic_reply(&mut self, board: &mut dyn RRIVBoard, address: char, identify: bool) {
+        let mut response = ['\0'; SDI12_BUFFER_SIZE];
+        let mut writer = CharBuffer { buffer: &mut response, cursor: 0 };
+        if identify {
+            // Advertise the basic command level; this probe does not implement all 1.4 commands.
+            // ll (SDI-12 version), 8-character vendor, 6-character model, 3-character revision.
+            let _ = write!(writer, "{}10RRIV    WELLPR001\r\n", address);
+        } else {
+            let _ = write!(writer, "{}\r\n", address);
+        }
+        SDI12::new(Sdi12Board::new(self.gpio, board)).send_response(response);
     }
 
     pub fn send_m_ack(&mut self, board: &mut dyn RRIVBoard, address: char, ttt: u32, n: u8) {
@@ -266,19 +294,32 @@ impl<'a> Sdi12RxProcessor {
             cursor: 0,
         };
 
-        let _ = write!(writer, "{}", address);
+        if write!(writer, "{}", address).is_err() {
+            return;
+        }
 
-        let mut i = 0;
-        for &value in &data {
-            let _ = write!(writer, "{:+.2}", value);
-            i += 1;
-            if i == n {
-                break;
+        for &value in data.iter().take(n as usize) {
+            if write!(writer, "{:+.2}", value).is_err() {
+                defmt::println!("SDI12: data response buffer full");
+                return;
+            }
+        }
+        if writer.cursor - 1 > 75 {
+            defmt::println!("SDI12: data response exceeds 75 characters");
+            return;
+        }
+
+        if self.crc_enabled {
+            let crc = encode_crc(crc16(&writer.buffer[..writer.cursor]));
+            if write!(writer, "{}{}{}", crc[0], crc[1], crc[2]).is_err() {
+                return;
             }
         }
 
         // End with <CR><LF>
-        let _ = write!(writer, "\r\n");
+        if write!(writer, "\r\n").is_err() {
+            return;
+        }
         let my_board = Sdi12Board::new(self.gpio, board);
         let mut sdi12 = SDI12::new(my_board);
         sdi12.send_response(resp_buffer);
@@ -384,6 +425,13 @@ impl<'a> Sdi12TxProcessor {
         let mut command : [char; SDI12_COMMAND_SIZE] = ['\0'; SDI12_COMMAND_SIZE];
         command[0] = self.address;
         match cmd {
+            Sdi12Command::Acknowledge => {
+                command[1] = '!';
+            }
+            Sdi12Command::Identify => {
+                command[1] = 'I';
+                command[2] = '!';
+            }
             Sdi12Command::HA => {
                 command[1] = 'H';
                 command[2] = 'A';
@@ -392,6 +440,11 @@ impl<'a> Sdi12TxProcessor {
             Sdi12Command::M => {
                 command[1] = 'M';
                 command[2] = '!';
+            }
+            Sdi12Command::MC => {
+                command[1] = 'M';
+                command[2] = 'C';
+                command[3] = '!';
             }
             Sdi12Command::Mc(id) => {
                 command[1] = 'M';
@@ -402,10 +455,6 @@ impl<'a> Sdi12TxProcessor {
                 command[1] = 'D';
                 command[2] = id;
                 command[3] = '!';
-            }
-            _ => {
-                defmt::println!("Wrong command");
-                return;
             }
         }
         sdi12.send_command(command);
@@ -454,6 +503,10 @@ impl<'a> Sdi12TxProcessor {
             // invalid response
             return None;
         }
+        if response[7] != '\r' || response[8] != '\n'
+            || !response[1..7].iter().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
 
         let ttt_str = &response[1..4];
         let mut ttt: u32 = 0; // Or u32, usize, etc.
@@ -494,15 +547,18 @@ impl<'a> Sdi12TxProcessor {
         };
 
         // parse the response
-        // format: <address><data><CR><LF>
+        // The active high-volume ASCII path requires <address><values><CRC><CR><LF>.
         let address_r = response[0];
         if address_r != self.address {
             // invalid response
             return None;
         }
         resp.address = address_r;
-        let response = &response[1..SDI12_BUFFER_SIZE];
-        let (parsed_data, count) = sdi12.parse_data(response);
+        let payload = validated_data_payload(&response)?;
+        let (parsed_data, count) = sdi12.parse_data(payload);
+        if count == 0 || count > MEASUREMENTS_IN_PAYLOAD {
+            return None;
+        }
 
         resp.count = count;
         for i in 0..MEASUREMENTS_IN_PAYLOAD as usize {
