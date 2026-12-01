@@ -16,7 +16,9 @@ impl GroundwaterFlowSDI12SpecialConfiguration {
         let gpio_pin = match &value["gpio_pin"] {
             serde_json::Value::Number(number) => {
                 if let Some(number) = number.as_u64() {
-                    if number >= 1 && number <= 8 {
+                    if (1..=8).contains(&number)
+                        || (cfg!(feature = "sdi12-i2c2-gpio") && number == 10)
+                    {
                         Some(number as u8)
                     } else {
                         return Err("invalid pin");
@@ -106,7 +108,7 @@ impl SensorDriver for GroundwaterFlowSDI12 {
 
     #[allow(unused)]
     fn setup(&mut self, board: &mut dyn rriv_board::RRIVBoard) {
-        board.set_gpio_pin_mode(5, rriv_board::gpio::GpioMode::PullDownInput);
+        board.set_gpio_pin_mode(self.special_config.gpio, rriv_board::gpio::GpioMode::PullDownInput);
         let mut sdi12_service = sdi12_service::Sdi12TxProcessor::new(self.special_config.gpio, self.special_config.sensor_address);
         sdi12_service.setup();
     }

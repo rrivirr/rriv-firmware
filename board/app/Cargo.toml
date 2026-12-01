@@ -31,4 +31,7 @@ features = ["rt", "stm32f103", "high"]
 default = ["storage-sdcard"]
 storage-sdcard = ["rriv_board_0_4_2/storage-sdcard"]
 storage-disabled = ["rriv_board_0_4_2/storage-disabled"]
+# Build with --features sdi12-i2c2-gpio to use PB10/PB11 as GPIO9/GPIO10;
+# I2C2 and sensors on that bus are unavailable in this build.
+sdi12-i2c2-gpio = ["rriv_board_0_4_2/sdi12-i2c2-gpio", "datalogger/sdi12-i2c2-gpio"]
 

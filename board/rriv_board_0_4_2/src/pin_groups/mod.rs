@@ -34,7 +34,7 @@ pub fn build(
     BatteryLevelPins,
     DynamicGpioPins,
     I2c1Pins,
-    I2c2Pins,
+    Option<I2c2Pins>,
     OscillatorControlPins,
     PowerPins,
     RgbLedPins,
@@ -61,7 +61,12 @@ pub fn build(
 
     let dynamic_gpio = DynamicGpioPins::build(
         pins.gpio1, pins.gpio2, pins.gpio3, pins.gpio4, pins.gpio5, pins.gpio6, pins.gpio7,
-        pins.gpio8, cr,
+        pins.gpio8,
+        #[cfg(feature = "sdi12-i2c2-gpio")]
+        pins.i2c2_scl,
+        #[cfg(feature = "sdi12-i2c2-gpio")]
+        pins.i2c2_sda,
+        cr,
     );
 
 
@@ -69,7 +74,10 @@ pub fn build(
 
     let i2c1 = I2c1Pins::build(pins.i2c1_scl, pins.i2c1_sda, cr);
 
-    let i2c2 = I2c2Pins::build(pins.i2c2_scl, pins.i2c2_sda, cr);
+    #[cfg(not(feature = "sdi12-i2c2-gpio"))]
+    let i2c2 = Some(I2c2Pins::build(pins.i2c2_scl, pins.i2c2_sda, cr));
+    #[cfg(feature = "sdi12-i2c2-gpio")]
+    let i2c2 = None;
 
     let oscillator_control = OscillatorControlPins::build(pins.enable_hse, cr);
 
