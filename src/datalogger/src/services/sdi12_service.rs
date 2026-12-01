@@ -3,6 +3,11 @@ use sdi12::*;
 use core::fmt::{self, Write};
 
 pub const MEASUREMENTS_IN_PAYLOAD: u8 = 4;
+// PB11 (logical GPIO10) is the SDI-12 data line when I2C2 is repurposed.
+#[cfg(feature = "sdi12-i2c2-gpio")]
+pub const PROBE_GPIO_PIN: u8 = 10;
+#[cfg(not(feature = "sdi12-i2c2-gpio"))]
+pub const PROBE_GPIO_PIN: u8 = 5;
 
 pub enum Sdi12Command {
     Acknowledge,

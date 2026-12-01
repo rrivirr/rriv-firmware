@@ -26,3 +26,4 @@ num-traits = { version = "0.2", default-features = false }
 [features]
 default = []
 sdi-12-locked = []
+sdi12-i2c2-gpio = []

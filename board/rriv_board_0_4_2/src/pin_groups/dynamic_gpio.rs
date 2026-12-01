@@ -10,6 +10,10 @@ pub struct DynamicGpioPins {
     pub gpio6: Pin<'C', 12, Dynamic>,
     pub gpio7: Pin<'C', 11, Dynamic>,
     pub gpio8: Pin<'C', 10, Dynamic>,
+    #[cfg(feature = "sdi12-i2c2-gpio")]
+    pub gpio9: Pin<'B', 10, Dynamic>,
+    #[cfg(feature = "sdi12-i2c2-gpio")]
+    pub gpio10: Pin<'B', 11, Dynamic>,
 }
 
 impl DynamicGpioPins {
@@ -22,6 +26,8 @@ impl DynamicGpioPins {
         gpio6: Pin<'C', 12>,
         gpio7: Pin<'C', 11>,
         gpio8: Pin<'C', 10>,
+        #[cfg(feature = "sdi12-i2c2-gpio")] gpio9: Pin<'B', 10>,
+        #[cfg(feature = "sdi12-i2c2-gpio")] gpio10: Pin<'B', 11>,
         cr: &mut GpioCr,
     ) -> Self {
         return DynamicGpioPins {
@@ -33,6 +39,10 @@ impl DynamicGpioPins {
             gpio6: gpio6.into_dynamic(&mut cr.gpioc_crh),
             gpio7: gpio7.into_dynamic(&mut cr.gpioc_crh),
             gpio8: gpio8.into_dynamic(&mut cr.gpioc_crh),
+            #[cfg(feature = "sdi12-i2c2-gpio")]
+            gpio9: gpio9.into_dynamic(&mut cr.gpiob_crh),
+            #[cfg(feature = "sdi12-i2c2-gpio")]
+            gpio10: gpio10.into_dynamic(&mut cr.gpiob_crh),
         };
     }
 }

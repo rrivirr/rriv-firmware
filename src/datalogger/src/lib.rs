@@ -135,10 +135,7 @@ impl DataLogger {
         command_service::setup(board);
         usart_service::setup(board);
 
-        let sdi12_gpio = 5;
-        self.sdi12_service = Some(sdi12_service::Sdi12RxProcessor::new(sdi12_gpio));
-
-        let sdi12_gpio = 5;
+        let sdi12_gpio = sdi12_service::PROBE_GPIO_PIN;
         self.sdi12_service = Some(sdi12_service::Sdi12RxProcessor::new(sdi12_gpio));
 
         // read all the sensors from EEPROM
@@ -200,7 +197,7 @@ impl DataLogger {
                 self.write_column_headers_to_storage(board);
             },
             DataLoggerMode::SDI12 => {
-                sdi12_service::setup(board, 5);
+                sdi12_service::setup(board, sdi12_service::PROBE_GPIO_PIN);
             }
             _ => {
                 if self.settings.toggles.enable_interactive_logging() {
@@ -905,7 +902,7 @@ impl DataLogger {
             "sdi12" => {
                 self.mode = DataLoggerMode::SDI12;
                 self.serial_tx_mode = DataLoggerSerialTxMode::Quiet;
-                sdi12_service::setup(board, 5);
+                sdi12_service::setup(board, sdi12_service::PROBE_GPIO_PIN);
                 board.set_debug(false);
                 defmt::println!("In SDI12 mode!");
             }
