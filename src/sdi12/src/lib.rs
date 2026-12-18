@@ -77,6 +77,17 @@ mod protocol_tests {
         assert_eq!(decode_received_char(b'1' | 0x80), Some('1'));
         assert_eq!(decode_received_char(b'1'), None);
     }
+
+    #[test]
+    fn discards_receive_edges_that_cannot_form_a_byte() {
+        assert_eq!(receive_bits(0, 1), Some((1, false)));
+        assert_eq!(receive_bits(8, 2), Some((1, true)));
+        assert_eq!(receive_bits(0, 9), None); // would shift a u8 mask by eight
+        assert_eq!(receive_bits(0, 10), None);
+        assert_eq!(receive_bits(9, 1), None);
+        assert_eq!(receive_bits(0, 0), None);
+        assert_eq!(num_bits_passed(u32::MAX), u16::MAX);
+    }
 }
 
 // RX BUFFER DATA
@@ -561,7 +572,22 @@ fn decode_received_char(byte: u8) -> Option<char> {
 }
 
 fn num_bits_passed(dt: u32) -> u16 {
-    ((dt + 2) / SDI12_TICKS_PER_BIT as u32) as u16
+    (dt.saturating_add(2) / SDI12_TICKS_PER_BIT as u32).min(u16::MAX as u32) as u16
+}
+
+// A gap longer than one character cannot be decoded from a single edge.
+// In particular, shifting an eight-bit mask by eight would panic.
+fn receive_bits(rx_state: u8, bits_passed: u16) -> Option<(u8, bool)> {
+    let bits_left = 9u8.checked_sub(rx_state)?;
+    if bits_passed == 0 || bits_passed > u16::from(bits_left) + 1 {
+        return None;
+    }
+    let next_char_started = bits_passed > u16::from(bits_left);
+    let bits_to_process = if next_char_started { bits_left } else { bits_passed as u8 };
+    if bits_to_process == 0 || bits_to_process > 8 {
+        return None;
+    }
+    Some((bits_to_process, next_char_started))
 }
 
 // Interrupt Handlers
@@ -606,10 +632,10 @@ pub fn datalogger_interrupt_handler(now: u32, gpio_state: bool) {
     }
     else {
         // Receiving bits for a byte
-        let bits_left = 9 - rx_state;
-
-        let next_char_started = bits_passed > bits_left as u16;
-        let mut bits_to_process = if next_char_started { bits_left } else { bits_passed as u8 };
+        let Some((mut bits_to_process, next_char_started)) = receive_bits(rx_state, bits_passed) else {
+            unsafe { RX_STATE = WAITING_FOR_START_BIT };
+            return;
+        };
         rx_state += bits_to_process;
 
         if gpio_state == true {
@@ -710,9 +736,10 @@ pub fn probe_interrupt_handler(now: u32, gpio_state: bool) {
         }
         _ => {
             // Receiving bits for a byte
-            let bits_left = 9 - rx_state;
-            let next_char_started = bits_passed > bits_left as u16;
-            let mut bits_to_process = if next_char_started { bits_left } else { bits_passed as u8 };
+            let Some((mut bits_to_process, next_char_started)) = receive_bits(rx_state, bits_passed) else {
+                unsafe { RX_STATE = WAITING_FOR_BREAK };
+                return;
+            };
             rx_state += bits_to_process;
 
             if gpio_state == true {
