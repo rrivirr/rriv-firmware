@@ -7,7 +7,8 @@
             "command": "cargo",
             "args": [
                 "build",
-                "-p=app"
+                "-p=app",
+                "--features=sdi12-i2c2-gpio"
             ],
             "problemMatcher": [
                 "$rustc"
@@ -25,7 +26,7 @@
                 "build",
                 "-p=app",
                 "--no-default-features",
-                "--features=storage-disabled"
+                "--features=storage-disabled,sdi12-i2c2-gpio"
             ],
             "problemMatcher": [
                 "$rustc"
@@ -44,7 +45,7 @@
                 "-p=app",
                 "--release",
                 "--no-default-features",
-                "--features=storage-disabled"
+                "--features=storage-disabled,sdi12-i2c2-gpio"
             ],
             "problemMatcher": [
                 "$rustc"
@@ -61,7 +62,8 @@
             "args": [
                 "build",
                 "--release",
-                "-p=app"
+                "-p=app",
+                "--features=sdi12-i2c2-gpio"
             ],
             "problemMatcher": [
                 "$rustc"
@@ -115,7 +117,8 @@
             "command": "cargo",
             "args": [
                 "build",
-                "-p=rriv_board_0_4_2"
+                "-p=rriv_board_0_4_2",
+                "--features=sdi12-i2c2-gpio"
             ],
             "problemMatcher": [
                 "$rustc"

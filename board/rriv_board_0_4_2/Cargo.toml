@@ -34,3 +34,4 @@ chrono = { version = "0.4.45", default-features = false }
 default = []
 storage-disabled = []
 storage-sdcard = []
+sdi12-i2c2-gpio = []

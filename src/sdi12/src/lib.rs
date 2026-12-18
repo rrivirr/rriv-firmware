@@ -11,6 +11,84 @@ const SDI12_TICKS_PER_BIT: u16 = 833; // 1 bit duration at 1200 baud
 const SDI12_GAP: u16 = 5000;
 pub const SDI12_BUFFER_SIZE: usize = 100; // size of the buffer for reading responses
 pub const SDI12_COMMAND_SIZE: usize = 10;
+const INVALID_RECEIVED_CHAR: char = '\u{FFFD}';
+
+/// CRC-16 used by SDI-12 data replies, calculated before the parity bit is added.
+pub fn crc16(data: &[char]) -> u16 {
+    let mut crc = 0u16;
+    for &c in data {
+        crc ^= c as u16;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xA001 } else { crc >> 1 };
+        }
+    }
+    crc
+}
+
+pub fn encode_crc(crc: u16) -> [char; 3] {
+    [
+        (0x40 | (crc >> 12) as u8) as char,
+        (0x40 | ((crc >> 6) as u8 & 0x3F)) as char,
+        (0x40 | (crc as u8 & 0x3F)) as char,
+    ]
+}
+
+/// Return the data characters between the address and CRC in an SDI-12 reply.
+pub fn validated_data_payload(response: &[char]) -> Option<&[char]> {
+    let cr = response.iter().position(|&c| c == '\r')?;
+    if cr < 4 || response.get(cr + 1) != Some(&'\n') {
+        return None;
+    }
+    if response[..cr].contains(&INVALID_RECEIVED_CHAR) {
+        return None;
+    }
+    let crc_start = cr - 3;
+    if &response[crc_start..cr] != encode_crc(crc16(&response[..crc_start])).as_slice() {
+        return None;
+    }
+    Some(&response[1..crc_start])
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    #[test]
+    fn matches_sdi12_specification_example() {
+        let data = ['0', '+', '3', '.', '1', '4'];
+        assert_eq!(encode_crc(crc16(&data)), ['O', 'q', 'Z']);
+        let reply = ['0', '+', '3', '.', '1', '4', 'O', 'q', 'Z', '\r', '\n'];
+        assert_eq!(validated_data_payload(&reply), Some(&data[1..]));
+    }
+
+    #[test]
+    fn rejects_corrupted_or_missing_crc() {
+        let corrupted = ['0', '+', '3', '.', '1', '5', 'O', 'q', 'Z', '\r', '\n'];
+        let missing = ['0', '+', '3', '.', '1', '4', '\r', '\n'];
+        assert_eq!(validated_data_payload(&corrupted), None);
+        assert_eq!(validated_data_payload(&missing), None);
+    }
+
+    #[test]
+    fn accepts_even_parity_and_rejects_flipped_parity() {
+        // '0' has two set data bits; '1' has three.
+        assert_eq!(decode_received_char(b'0'), Some('0'));
+        assert_eq!(decode_received_char(b'0' | 0x80), None);
+        assert_eq!(decode_received_char(b'1' | 0x80), Some('1'));
+        assert_eq!(decode_received_char(b'1'), None);
+    }
+
+    #[test]
+    fn discards_receive_edges_that_cannot_form_a_byte() {
+        assert_eq!(receive_bits(0, 1), Some((1, false)));
+        assert_eq!(receive_bits(8, 2), Some((1, true)));
+        assert_eq!(receive_bits(0, 9), None); // would shift a u8 mask by eight
+        assert_eq!(receive_bits(0, 10), None);
+        assert_eq!(receive_bits(9, 1), None);
+        assert_eq!(receive_bits(0, 0), None);
+        assert_eq!(num_bits_passed(u32::MAX), u16::MAX);
+    }
+}
 
 // RX BUFFER DATA
 const WAITING_FOR_START_BIT: u8 = 255;
@@ -288,16 +366,7 @@ impl<B> SDI12<B> where B: BoardForSDI12,
             return None;
         }
 
-        let character_data = byte & 0x7F;
-
-        // Verify the parity bit here before returning)
-        let parity_bit_received = (byte >> 7) & 1 == 1;
-        let parity_bit_calculated = parity_bit(character_data);
-        if parity_bit_received != parity_bit_calculated {
-            return None;
-        }
-
-        Some(character_data as char)
+        decode_received_char(byte)
     }
 
     pub fn send_command(&mut self, command: [char; SDI12_COMMAND_SIZE]) {
@@ -400,8 +469,10 @@ impl<B> SDI12<B> where B: BoardForSDI12,
                     if let Ok(s) = core::str::from_utf8(&temp_buf[..temp_len]) {
                         // Parse the float
                         if let Ok(val) = s.parse::<f32>() {
-                            data[count] = val;
-                            count += 1;
+                            if count < data.len() {
+                                data[count] = val;
+                                count += 1;
+                            }
                         }
                     }
                 }
@@ -419,6 +490,15 @@ impl<B> SDI12<B> where B: BoardForSDI12,
             else if c.is_ascii() && temp_len < temp_buf.len() {
                 temp_buf[temp_len] = c as u8;
                 temp_len += 1;
+            }
+        }
+
+        if temp_len > 0 && count < data.len() {
+            if let Ok(s) = core::str::from_utf8(&temp_buf[..temp_len]) {
+                if let Ok(val) = s.parse::<f32>() {
+                    data[count] = val;
+                    count += 1;
+                }
             }
         }
 
@@ -484,8 +564,30 @@ fn parity_bit(byte: u8) -> bool {
     count % 2 == 1
 }
 
+fn decode_received_char(byte: u8) -> Option<char> {
+    // The ISR records a LOW data-line level as 1, including the parity bit.
+    let character = byte & 0x7F;
+    let received_parity = byte & 0x80 != 0;
+    (received_parity == parity_bit(character)).then_some(character as char)
+}
+
 fn num_bits_passed(dt: u32) -> u16 {
-    ((dt + 2) / SDI12_TICKS_PER_BIT as u32) as u16
+    (dt.saturating_add(2) / SDI12_TICKS_PER_BIT as u32).min(u16::MAX as u32) as u16
+}
+
+// A gap longer than one character cannot be decoded from a single edge.
+// In particular, shifting an eight-bit mask by eight would panic.
+fn receive_bits(rx_state: u8, bits_passed: u16) -> Option<(u8, bool)> {
+    let bits_left = 9u8.checked_sub(rx_state)?;
+    if bits_passed == 0 || bits_passed > u16::from(bits_left) + 1 {
+        return None;
+    }
+    let next_char_started = bits_passed > u16::from(bits_left);
+    let bits_to_process = if next_char_started { bits_left } else { bits_passed as u8 };
+    if bits_to_process == 0 || bits_to_process > 8 {
+        return None;
+    }
+    Some((bits_to_process, next_char_started))
 }
 
 // Interrupt Handlers
@@ -530,10 +632,10 @@ pub fn datalogger_interrupt_handler(now: u32, gpio_state: bool) {
     }
     else {
         // Receiving bits for a byte
-        let bits_left = 9 - rx_state;
-
-        let next_char_started = bits_passed > bits_left as u16;
-        let mut bits_to_process = if next_char_started { bits_left } else { bits_passed as u8 };
+        let Some((mut bits_to_process, next_char_started)) = receive_bits(rx_state, bits_passed) else {
+            unsafe { RX_STATE = WAITING_FOR_START_BIT };
+            return;
+        };
         rx_state += bits_to_process;
 
         if gpio_state == true {
@@ -556,18 +658,9 @@ pub fn datalogger_interrupt_handler(now: u32, gpio_state: bool) {
         }
 
         if rx_state > 7 {
-            // check parity bit
-            // let parity_bit_received = (rx_value >> 7) & 1 == 0;
-            // let parity_bit_calculated = parity_bit(rx_value & 0x7F);
-            // if parity_bit_received == parity_bit_calculated {
-            //     char_to_buffer((rx_value & 0x7F) as char);
-            // }
-            // else {
-            //     defmt::println!("Parity error, discarding byte");
-            //     start_char();
-            //     return;
-            // }
-            char_to_buffer((rx_value & 0x7F) as char);
+            // Preserve a bad byte's position so a damaged command cannot become
+            // a different, shorter valid command when the caller parses it.
+            char_to_buffer(decode_received_char(rx_value).unwrap_or(INVALID_RECEIVED_CHAR));
 
             if gpio_state == false || !next_char_started {
                 rx_state = WAITING_FOR_START_BIT;
@@ -643,9 +736,10 @@ pub fn probe_interrupt_handler(now: u32, gpio_state: bool) {
         }
         _ => {
             // Receiving bits for a byte
-            let bits_left = 9 - rx_state;
-            let next_char_started = bits_passed > bits_left as u16;
-            let mut bits_to_process = if next_char_started { bits_left } else { bits_passed as u8 };
+            let Some((mut bits_to_process, next_char_started)) = receive_bits(rx_state, bits_passed) else {
+                unsafe { RX_STATE = WAITING_FOR_BREAK };
+                return;
+            };
             rx_state += bits_to_process;
 
             if gpio_state == true {
@@ -668,18 +762,7 @@ pub fn probe_interrupt_handler(now: u32, gpio_state: bool) {
             }
 
             if rx_state > 7 {
-                // check parity bit
-                // let parity_bit_received = (rx_value >> 7) & 1 == 0;
-                // let parity_bit_calculated = parity_bit(rx_value & 0x7F);
-                // if parity_bit_received == parity_bit_calculated {
-                //     char_to_buffer((rx_value & 0x7F) as char);
-                // }
-                // else {
-                //     defmt::println!("Parity error, discarding byte");
-                //     start_char();
-                //     return;
-                // }
-                char_to_buffer((rx_value & 0x7F) as char);
+                char_to_buffer(decode_received_char(rx_value).unwrap_or(INVALID_RECEIVED_CHAR));
                 if gpio_state == false || !next_char_started {
                     rx_state = WAITING_FOR_START_BIT;
                 }

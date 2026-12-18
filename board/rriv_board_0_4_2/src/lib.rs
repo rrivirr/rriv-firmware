@@ -123,7 +123,7 @@ pub struct Board {
     pub rgb_led: RgbLed,
     pub oscillator_control: OscillatorControl,
     pub i2c1: Option<BoardI2c1>,
-    pub i2c2: BoardI2c2,
+    pub i2c2: Option<BoardI2c2>,
     pub internal_rtc: Rtc,
     pub storage: Option<Storage>,
     pub debug: bool,
@@ -551,7 +551,10 @@ impl RRIVBoard for Board {
     }
 
     fn ic2_read(&mut self, addr: u8, buffer: &mut [u8]) -> Result<(), ()> {
-        match self.i2c2.read(addr, buffer) {
+        let Some(i2c2) = self.i2c2.as_mut() else {
+            return Err(());
+        };
+        match i2c2.read(addr, buffer) {
             Ok(_) => return Ok(()),
             Err(e) => {
                 rriv_board::RRIVBoard::serial_debug(
@@ -567,7 +570,10 @@ impl RRIVBoard for Board {
     }
 
     fn ic2_write(&mut self, addr: u8, message: &[u8]) -> Result<(), ()> {
-        match self.i2c2.write(addr, message) {
+        let Some(i2c2) = self.i2c2.as_mut() else {
+            return Err(());
+        };
+        match i2c2.write(addr, message) {
             Ok(_) => return Ok(()),
             Err(e) => {
                 let kind = match e {
@@ -588,7 +594,10 @@ impl RRIVBoard for Board {
     }
 
     fn ic2_write_read(&mut self, addr: u8, message: &[u8], buffer: &mut [u8]) -> Result<(), ()> {
-        match self.i2c2.write_read(addr, message, buffer) {
+        let Some(i2c2) = self.i2c2.as_mut() else {
+            return Err(());
+        };
+        match i2c2.write_read(addr, message, buffer) {
             Ok(_) => return Ok(()),
             Err(e) => {
                 let kind = match e {
@@ -756,9 +765,18 @@ impl RRIVBoard for Board {
                 let gpio = &mut self.gpio.gpio8;
                 write_gpio!(gpio, value);
             }
-            _ => {
-                let gpio = &mut self.gpio.gpio6;
+            #[cfg(feature = "sdi12-i2c2-gpio")]
+            9 => {
+                let gpio = &mut self.gpio.gpio9;
                 write_gpio!(gpio, value);
+            }
+            #[cfg(feature = "sdi12-i2c2-gpio")]
+            10 => {
+                let gpio = &mut self.gpio.gpio10;
+                write_gpio!(gpio, value);
+            }
+            _ => {
+                // An unavailable pin must not drive another GPIO.
             }
         };
     }
@@ -812,6 +830,18 @@ impl RRIVBoard for Board {
                 let pin =  &mut self.gpio.gpio8;
                 return read_pin!(pin);
             },
+            #[cfg(feature = "sdi12-i2c2-gpio")]
+            9 => {
+                let pin = &mut self.gpio.gpio9;
+                return read_pin!(pin);
+            },
+            #[cfg(feature = "sdi12-i2c2-gpio")]
+            10 => {
+                let pin = &mut self.gpio.gpio10;
+                return read_pin!(pin);
+            },
+            #[cfg(not(feature = "sdi12-i2c2-gpio"))]
+            9 | 10 => return Ok(false),
             _ => {
                 return Err(());
             }
@@ -859,6 +889,18 @@ impl RRIVBoard for Board {
             8 => {
                 let cr = &mut self.gpio_cr.gpioc_crh;
                 let pin = &mut self.gpio.gpio8;
+                set_pin_mode!(pin, cr, mode);
+            }
+            #[cfg(feature = "sdi12-i2c2-gpio")]
+            9 => {
+                let cr = &mut self.gpio_cr.gpiob_crh;
+                let pin = &mut self.gpio.gpio9;
+                set_pin_mode!(pin, cr, mode);
+            }
+            #[cfg(feature = "sdi12-i2c2-gpio")]
+            10 => {
+                let cr = &mut self.gpio_cr.gpiob_crh;
+                let pin = &mut self.gpio.gpio10;
                 set_pin_mode!(pin, cr, mode);
             }
             _ => {}
@@ -909,11 +951,17 @@ impl RRIVBoard for Board {
     
 
     fn enable_interrupt(&self){
+        #[cfg(not(feature = "sdi12-i2c2-gpio"))]
         unsafe { NVIC::unmask(pac::Interrupt::EXTI2) };
+        #[cfg(feature = "sdi12-i2c2-gpio")]
+        unsafe { NVIC::unmask(pac::Interrupt::EXTI15_10) };
     }
     
     fn disable_interrupt(&self){
+        #[cfg(not(feature = "sdi12-i2c2-gpio"))]
         NVIC::mask(pac::Interrupt::EXTI2);
+        #[cfg(feature = "sdi12-i2c2-gpio")]
+        NVIC::mask(pac::Interrupt::EXTI15_10);
     }
 
     fn get_current_time(&self) -> u32 {
@@ -963,6 +1011,7 @@ fn USB_LP_CAN_RX0() {
     });
 }
 
+#[cfg(not(feature = "sdi12-i2c2-gpio"))]
 #[interrupt]
 fn EXTI2() {
     let exti = unsafe { &*pac::EXTI::ptr() };
@@ -981,6 +1030,23 @@ fn EXTI2() {
             }
         });
         // defmt::println!("GPIO interrupt at {}", now);
+    }
+}
+
+#[cfg(feature = "sdi12-i2c2-gpio")]
+#[interrupt]
+fn EXTI15_10() {
+    let exti = unsafe { &*pac::EXTI::ptr() };
+    if exti.pr.read().pr11().bit_is_set() {
+        exti.pr.write(|w| w.pr11().set_bit());
+        let now = cortex_m::peripheral::DWT::cycle_count() / SYSCLK_MHZ;
+        let is_high = unsafe { (*pac::GPIOB::ptr()).idr.read().bits() & (1 << 11) != 0 };
+        cortex_m::interrupt::free(|_cs| unsafe {
+            #[allow(static_mut_refs)]
+            if let Some(callback) = &mut GPIO_INTERRUPT_FUNCTION {
+                callback(now, is_high);
+            }
+        });
     }
 }
 
@@ -1099,7 +1165,7 @@ impl BoardBuilder {
         Board {
             uid: self.uid.unwrap(),
             i2c1: self.i2c1,
-            i2c2: self.i2c2.unwrap(),
+            i2c2: self.i2c2,
             delay: self.delay.unwrap(),
             precise_delay: self.precise_delay.unwrap(),
             gpio: self.gpio.unwrap(),
@@ -1383,7 +1449,7 @@ impl BoardBuilder {
             battery_level_pins,
             mut dynamic_gpio_pins,
             i2c1_pins,
-            i2c2_pins,
+            _i2c2_pins,
             mut oscillator_control_pins,
             mut power_pins,
             rgb_led_pins,
@@ -1392,6 +1458,9 @@ impl BoardBuilder {
             spi2_pins,
             usb_pins,
         ) = pin_groups::build(pins, &mut gpio_cr);
+
+        #[cfg(feature = "sdi12-i2c2-gpio")]
+        defmt::println!("I2C2 disabled; PB10/PB11 available as GPIO9/GPIO10");
 
         // Turn on the switched 3V rail. into_push_pull_output() leaves PC5 low, and the
         // SD card is powered from this rail, so storage::build fails if this is skipped.
@@ -1436,13 +1505,25 @@ impl BoardBuilder {
         watchdog.feed();
     
 
-        dynamic_gpio_pins.gpio5.make_interrupt_source(&mut afio);
-        dynamic_gpio_pins.gpio5.trigger_on_edge(&mut device_peripherals.EXTI, Edge::RisingFalling);
-        dynamic_gpio_pins.gpio5.enable_interrupt(&mut device_peripherals.EXTI);
+        #[cfg(not(feature = "sdi12-i2c2-gpio"))]
+        {
+            dynamic_gpio_pins.gpio5.make_interrupt_source(&mut afio);
+            dynamic_gpio_pins.gpio5.trigger_on_edge(&mut device_peripherals.EXTI, Edge::RisingFalling);
+            dynamic_gpio_pins.gpio5.enable_interrupt(&mut device_peripherals.EXTI);
+        }
+        #[cfg(feature = "sdi12-i2c2-gpio")]
+        {
+            dynamic_gpio_pins.gpio10.make_interrupt_source(&mut afio);
+            dynamic_gpio_pins.gpio10.trigger_on_edge(&mut device_peripherals.EXTI, Edge::RisingFalling);
+            dynamic_gpio_pins.gpio10.enable_interrupt(&mut device_peripherals.EXTI);
+        }
         
         // unsafe { NVIC::unmask(pac::Interrupt::EXTI2) };
         // Disable interrupts on start
+        #[cfg(not(feature = "sdi12-i2c2-gpio"))]
         NVIC::mask(pac::Interrupt::EXTI2);
+        #[cfg(feature = "sdi12-i2c2-gpio")]
+        NVIC::mask(pac::Interrupt::EXTI15_10);
 
 
         BoardBuilder::setup_serial(
@@ -1558,6 +1639,9 @@ impl BoardBuilder {
 
         // defmt::println!("skipping unhang I2C2 if hung");
 
+        #[cfg(not(feature = "sdi12-i2c2-gpio"))]
+        let mut i2c2 = {
+        let i2c2_pins = _i2c2_pins.unwrap();
         defmt::println!("unhang I2C2 if hung");
 
         let mut scl2 = i2c2_pins
@@ -1592,9 +1676,11 @@ impl BoardBuilder {
 
         let i2c2_pins = I2c2Pins::rebuild(scl2, sda2, &mut gpio_cr);
 
-        let mut i2c2 =
+        let i2c2 =
             BoardBuilder::setup_i2c2(i2c2_pins, &mut gpio_cr, device_peripherals.I2C2, &clocks);
         defmt::println!("set up i2c2 done");
+        i2c2
+        };
 
         defmt::println!("i2c1 scanning...");
 
@@ -1621,6 +1707,8 @@ impl BoardBuilder {
         watchdog.feed();
         
 
+        #[cfg(not(feature = "sdi12-i2c2-gpio"))]
+        {
         defmt::println!("i2c2 scanning...");
         for addr in 0x00_u8..0x7F {
             // Write the empty array and check the slave response.
@@ -1632,6 +1720,7 @@ impl BoardBuilder {
             delay.delay_ms(10_u32);
         }
         defmt::println!("scan is done");
+        }
 
         watchdog.feed();
 
@@ -1639,7 +1728,10 @@ impl BoardBuilder {
         self.external_adc.as_mut().unwrap().configure(&mut i2c1);
 
         self.i2c1 = Some(i2c1);
-        self.i2c2 = Some(i2c2);
+        #[cfg(not(feature = "sdi12-i2c2-gpio"))]
+        {
+            self.i2c2 = Some(i2c2);
+        }
 
         // a basic idea is to have the struct for a given periphal take ownership of the register block that controls stuff there
         // then Board would have ownership of the feature object, and make changes to the the registers (say through shutdown) through the interface of that struct

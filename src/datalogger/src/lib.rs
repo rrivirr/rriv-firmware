@@ -135,10 +135,7 @@ impl DataLogger {
         command_service::setup(board);
         usart_service::setup(board);
 
-        let sdi12_gpio = 5;
-        self.sdi12_service = Some(sdi12_service::Sdi12RxProcessor::new(sdi12_gpio));
-
-        let sdi12_gpio = 5;
+        let sdi12_gpio = sdi12_service::PROBE_GPIO_PIN;
         self.sdi12_service = Some(sdi12_service::Sdi12RxProcessor::new(sdi12_gpio));
 
         // read all the sensors from EEPROM
@@ -200,7 +197,7 @@ impl DataLogger {
                 self.write_column_headers_to_storage(board);
             },
             DataLoggerMode::SDI12 => {
-                sdi12_service::setup(board, 5);
+                sdi12_service::setup(board, sdi12_service::PROBE_GPIO_PIN);
             }
             _ => {
                 if self.settings.toggles.enable_interactive_logging() {
@@ -366,6 +363,7 @@ impl DataLogger {
             }
             DataLoggerMode::SDI12 => {
                 let mut take_measurement = false;
+                let mut send_service_request = false;
                 if let Some(sdi12_service) = &mut self.sdi12_service {
                     // if sdi12_service.is_awake() == false {
                     //     sdi12_service.wake_up(board);
@@ -376,7 +374,39 @@ impl DataLogger {
                         match sdi12_service.take_message('0', board) {
                             Ok(mode) => {
                                 match mode {
+                                    Sdi12Command::Acknowledge => {
+                                        sdi12_service.send_basic_reply(board, '0', false);
+                                        sdi12_service.sleep(board);
+                                    }
+                                    Sdi12Command::Identify => {
+                                        sdi12_service.send_basic_reply(board, '0', true);
+                                        sdi12_service.sleep(board);
+                                    }
                                     Sdi12Command::M => {
+                                        let mut count = 0;
+                                        for driver in self.sensor_drivers.iter_mut().flatten() {
+                                            count += driver.get_measured_parameter_count();
+                                        }
+                                        let n = count.min(9) as u8;
+                                        sdi12_service.send_m_ack(board, '0', 5, n);
+                                        sdi12_service.set_total_measurements(n as usize);
+                                        sdi12_service.set_crc_enabled(false);
+                                        take_measurement = true;
+                                        send_service_request = true;
+                                        sdi12_service.sleep(board);
+                                    }
+                                    Sdi12Command::MC => {
+                                        let mut count = 0;
+                                        for driver in self.sensor_drivers.iter_mut().flatten() {
+                                            count += driver.get_measured_parameter_count();
+                                        }
+                                        let n = count.min(9) as u8;
+                                        sdi12_service.send_m_ack(board, '0', 5, n);
+                                        sdi12_service.set_total_measurements(n as usize);
+                                        sdi12_service.set_crc_enabled(true);
+                                        take_measurement = true;
+                                        send_service_request = true;
+                                        sdi12_service.sleep(board);
                                     }
 
                                     Sdi12Command::HA => {
@@ -391,8 +421,10 @@ impl DataLogger {
 
                                         let measurement_time = 5; // 5 seconds approximate for now
                                         defmt::println!("total_measurements: {}", total_measurements_count);
+                                        total_measurements_count = total_measurements_count.min(36);
                                         sdi12_service.send_ha_ack(board, '0', measurement_time, total_measurements_count);
                                         sdi12_service.set_total_measurements(total_measurements_count);
+                                        sdi12_service.set_crc_enabled(true);
                                         take_measurement = true;
                                         sdi12_service.sleep(board); // this sensor doesn't have readings immediately available.
                                         defmt::println!("SDI12: sleep");
@@ -416,46 +448,43 @@ impl DataLogger {
                                             let n = if total_measurements_count > 9 {9_u8} else {total_measurements_count as u8};
                                             sdi12_service.send_m_ack(board, '0', measurement_time, n);
                                             sdi12_service.set_total_measurements(n as usize);
+                                            sdi12_service.set_crc_enabled(false);
                                             take_measurement = true;
+                                            send_service_request = true;
                                             sdi12_service.sleep(board); // this sensor doesn't have readings immediately available.
                                             board.usb_serial_send(format_args!("SDI12: sleep\n"));
+                                        } else {
+                                            // This probe defines no additional measurement groups.
+                                            sdi12_service.send_m_ack(board, '0', 0, 0);
+                                            sdi12_service.set_total_measurements(0);
+                                            sdi12_service.set_crc_enabled(false);
+                                            sdi12_service.sleep(board);
                                         }
                                         defmt::println!("Sent Ack to M");
                                     }
 
                                     Sdi12Command::D(digit) => {
-                                       
-                                            let mut data_send: [f64; MEASUREMENTS_IN_PAYLOAD as usize] = [f64::MAX; MEASUREMENTS_IN_PAYLOAD as usize];
-
-                                            let index = digit.to_digit(10);
-                                            if index.is_none() {
-                                                defmt::println!("parse error");
-                                                return;
-                                                //TODO: best way to handle this?
-                                            }
-                                            let index = index.unwrap() as usize;
+                                            let mut data_send = [0.0; MEASUREMENTS_IN_PAYLOAD as usize];
+                                            let index = digit.to_digit(10).unwrap() as usize;
                                             defmt::println!("index {}", index);
 
                                             let total_measurements = sdi12_service.get_total_measurements();
                                             let start = index * MEASUREMENTS_IN_PAYLOAD as usize;
-                                            if start > total_measurements {
-                                                defmt::println!("SDI12: error, data request out of range");
-                                                return;
+                                            if start >= total_measurements {
+                                                sdi12_service.send_data(board, '0', data_send, 0);
+                                                sdi12_service.sleep(board);
+                                            } else {
+                                                defmt::println!("total {}, start {}", total_measurements, start);
+                                                let end = start + min(MEASUREMENTS_IN_PAYLOAD as usize, total_measurements - start);
+                                                for i in start..end {
+                                                    data_send[i-start] = sdi12_service.get_data(i);
+                                                }
+
+                                                defmt::println!("Data ready");
+                                                sdi12_service.send_data(board, '0', data_send, (end - start) as u8);
+                                                defmt::println!("Sent data");
+                                                sdi12_service.sleep(board);
                                             }
-                                            defmt::println!("total {}, start {}", total_measurements, start);
-                                            let end = start + min(MEASUREMENTS_IN_PAYLOAD as usize, total_measurements - start);
-                                            for i in start..end {
-                                                data_send[i-start] = sdi12_service.get_data(i);
-                                            }
-                                            
-                                            defmt::println!("Data ready");
-                                            sdi12_service.send_data(board, '0', data_send, min(MEASUREMENTS_IN_PAYLOAD, (sdi12_service.get_total_measurements() - start) as u8));
-                                            defmt::println!("Sent data");
-                                            sdi12_service.sleep(board);
-                                            // if end == sdi12_service.get_total_measurements() {
-                                            //     sdi12_service.sleep(board);
-                                            //     board.usb_serial_send(format_args!("SDI12: sleep\n"));
-                                            // }
                                     }
                                 }
                             }
@@ -493,6 +522,11 @@ impl DataLogger {
                                 measurement_index = measurement_index + 1;
                             }
                         }
+                    }
+
+                    if send_service_request {
+                        sdi12_service.send_basic_reply(board, '0', false);
+                        sdi12_service.sleep(board);
                     }
 
                     board.usb_serial_send(format_args!("SDI12: measurement ready\n"));
@@ -868,7 +902,7 @@ impl DataLogger {
             "sdi12" => {
                 self.mode = DataLoggerMode::SDI12;
                 self.serial_tx_mode = DataLoggerSerialTxMode::Quiet;
-                sdi12_service::setup(board, 5);
+                sdi12_service::setup(board, sdi12_service::PROBE_GPIO_PIN);
                 board.set_debug(false);
                 defmt::println!("In SDI12 mode!");
             }
