@@ -152,8 +152,15 @@ pub struct SensorSetPayload {
     pub r#type: Option<Value>,     
 }
 
+#[derive(PartialEq, Eq)]
+pub enum SensorTypeInput {
+    Absent,
+    Valid(u16),
+    Invalid,
+}
+
 pub struct SensorSetPayloadValues {
-    pub sensor_type_id: Option<u16>,
+    pub sensor_type: SensorTypeInput,
     pub sensor_id: Option<[u8; 6]>,
 }
 
@@ -177,23 +184,21 @@ impl SensorSetPayload {
             };
         }
 
-        let mut sensor_type_id= None;
-        if let Some(sensor_type) = &self.r#type {
-            match &sensor_type {
-                serde_json::Value::String(sensor_type) => {
-                    match crate::registry::sensor_type_id_from_name(&sensor_type) {
-                        Ok(sensor_type) => sensor_type_id = Some(sensor_type),
+        let mut sensor_type = SensorTypeInput::Absent;
+        if let Some(sensor_type_value) = &self.r#type {
+            match sensor_type_value {
+                serde_json::Value::String(sensor_type_name) => {
+                    match crate::registry::sensor_type_id_from_name(sensor_type_name) {
+                        Ok(sensor_type_id) => {
+                            sensor_type = SensorTypeInput::Valid(sensor_type_id);
+                        }
                         Err(_) => {
-                            // responses::send_command_response_message(board, "sensor type not found");
-                            // return Err("sensor type not found");
-                            sensor_type_id = None;
+                            sensor_type = SensorTypeInput::Invalid;
                         }
                     }
                 }
                 _ => {
-                    // responses::send_command_response_message(board, "sensor type not specified");
-                    // return Err("sensor type not specified");
-                    sensor_type_id = None;
+                    sensor_type = SensorTypeInput::Invalid;
                 }
             }
         } else {
@@ -207,7 +212,7 @@ impl SensorSetPayload {
         
         let values = SensorSetPayloadValues {
             sensor_id: sensor_id,
-            sensor_type_id: sensor_type_id
+            sensor_type: sensor_type
         };
         Ok(values)
     }
