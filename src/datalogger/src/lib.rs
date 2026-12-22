@@ -978,9 +978,18 @@ impl DataLogger {
                 } else {
                     if let Some(ref mut driver) = driver {
 
-                        if payload_values.sensor_type_id.is_some() {
-                            responses::send_command_response_error(board, "sensor type cannot be specified when updating","");
-                            return;
+                        match payload_values.sensor_type {
+                            SensorTypeInput::Absent => {}
+                            SensorTypeInput::Valid(sensor_type_id) => {
+                                if sensor_type_id != driver.get_type_id() {
+                                    responses::send_command_response_error(board, "sensor type cannot be changed when updating", "");
+                                    return;
+                                }
+                            }
+                            SensorTypeInput::Invalid => {
+                                responses::send_command_response_error(board, "sensor type not found", "");
+                                return;
+                            }
                         }
                         
                         // release bound resources so they can be checked and rebound or changed in next step

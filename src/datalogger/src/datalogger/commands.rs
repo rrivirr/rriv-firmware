@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 extern crate alloc;
 use crate::alloc::string::ToString;
 use crate::datalogger::payloads::{
-    SensorCalibratePointPayload, SensorSetPayloadValues,
+    SensorCalibratePointPayload, SensorSetPayloadValues, SensorTypeInput,
 };
 use crate::drivers::types::{SensorDriverGeneralConfiguration};
 use alloc::boxed::Box;
@@ -113,13 +113,11 @@ pub fn build_driver(
 
     defmt::println!("looking up funcs");
     let registry = crate::registry::get_registry();
-    if payload_values.sensor_type_id.is_none() {
-        return Err(
-            "sensor type not specified"
-        )
-    }
-
-    let sensor_type_id = payload_values.sensor_type_id.unwrap();
+    let sensor_type_id = match payload_values.sensor_type {
+        SensorTypeInput::Valid(sensor_type_id) => sensor_type_id,
+        SensorTypeInput::Absent => return Err("sensor type not specified"),
+        SensorTypeInput::Invalid => return Err("sensor type not found"),
+    };
     let create_function = registry[usize::from(sensor_type_id)];
 
     if let Some(functions) = create_function {
